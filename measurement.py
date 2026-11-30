@@ -7,8 +7,8 @@ import numpy as np
 
 from config import ExperimentConfig
 from instruments import ArbGenerator, configured_scope, read_scope_channel
-from pulse_subtraction import (measured_voltage_on_first_rise, subtract_pund_pulses,
-                                work_and_polarization_change)
+from pulse_subtraction import (on_first_rise, second_pulse_charge, subtract_pund_pulses,
+                                total_work_and_charge, work_and_polarization_change)
 from waveform import build_pund_waveform
 
 
@@ -27,7 +27,13 @@ class Measurement:
     rise_voltage_v: np.ndarray
     rise_voltage_measured_v: np.ndarray
     rise_voltage_resistor_v: np.ndarray
+    # I_P - I_U over the rise window. In the "total_work" mode U is the linear
+    # rise whatever P is, so this (and delta_p_c_per_m2) is a true PUND
+    # subtraction only for the linear protocol.
     rise_current_diff_a: np.ndarray
+    rise_current_a: np.ndarray  # I_P over the rise window, nothing subtracted
+    # "total_work" mode: integral(V * I_P dt) over the P rise (total energy);
+    # otherwise integral(V * I_diff dt).
     work_j: float
     delta_p_c_per_m2: float
     # What BO asked for (fed into the waveform builder / logged as Xopt's input).
@@ -38,10 +44,16 @@ class Measurement:
     # are coefficients, not voltages at these times, so compare against
     # waveform.rise_voltage evaluated at the knot times instead.
     measured_control_voltages_v: np.ndarray
+    # "total_work" mode only (None otherwise): integral(I_U dt) / area over
+    # U's rise + flat top (the constraint), and integral(I_P dt) / area over
+    # the P rise (includes capacitive and leakage charge, not only switching).
+    u_charge_c_per_m2: float | None = None
+    p_rise_charge_c_per_m2: float | None = None
 
 
 def apply_rise_and_measure(control_voltages_v: np.ndarray, cfg: ExperimentConfig) -> Measurement:
-    arb, timing = build_pund_waveform(control_voltages_v, cfg.waveform)
+    total_work = cfg.bo.mode == "total_work"
+    arb, timing = build_pund_waveform(control_voltages_v, cfg.waveform, total_work)
     if cfg.scope_capture_periods < 1:
         raise ValueError("scope_capture_periods must be at least 1")
     capture_duration_s = cfg.scope_capture_periods * arb.duration_s
@@ -94,18 +106,16 @@ def apply_rise_and_measure(control_voltages_v: np.ndarray, cfg: ExperimentConfig
     rise_time_s, current_diff_a = subtract_pund_pulses(
         relative_time, current, timing, cfg.scope_capture_periods
     )
-    _, rise_voltage_v = measured_voltage_on_first_rise(
-        relative_time, voltage, timing, cfg.scope_capture_periods
-    )
-    _, rise_voltage_measured_v = measured_voltage_on_first_rise(
-        relative_time, voltage_measured, timing, cfg.scope_capture_periods
-    )
-    _, rise_voltage_resistor_v = measured_voltage_on_first_rise(
-        relative_time, voltage_resistor, timing, cfg.scope_capture_periods
-    )
-    work_j, delta_p = work_and_polarization_change(
-        rise_time_s, current_diff_a, rise_voltage_v, cfg.device.electrode_area_m2
-    )
+    _, rise_voltage_v = on_first_rise(relative_time, voltage, timing, cfg.scope_capture_periods)
+    _, rise_voltage_measured_v = on_first_rise(relative_time, voltage_measured, timing, cfg.scope_capture_periods)
+    _, rise_voltage_resistor_v = on_first_rise(relative_time, voltage_resistor, timing, cfg.scope_capture_periods)
+    _, rise_current_a = on_first_rise(relative_time, current, timing, cfg.scope_capture_periods)
+    area = cfg.device.electrode_area_m2
+    work_j, delta_p = work_and_polarization_change(rise_time_s, current_diff_a, rise_voltage_v, area)
+    u_charge = p_rise_charge = None
+    if total_work:
+        work_j, p_rise_charge = total_work_and_charge(rise_time_s, rise_current_a, rise_voltage_v, area)
+        u_charge = second_pulse_charge(relative_time, current, timing, cfg.scope_capture_periods) / area
     proposed = np.asarray(control_voltages_v, dtype=float)
     # Same nominal knot times build_shaped_rise used to lay out the proposed
     # vector; read the measured rise voltage back at those instants.
@@ -114,6 +124,6 @@ def apply_rise_and_measure(control_voltages_v: np.ndarray, cfg: ExperimentConfig
     return Measurement(
         relative_time, current, voltage, voltage_measured, voltage_resistor,
         rise_time_s, rise_voltage_v, rise_voltage_measured_v, rise_voltage_resistor_v, current_diff_a,
-        work_j, delta_p,
-        proposed.copy(), measured_controls,
+        rise_current_a, work_j, delta_p,
+        proposed.copy(), measured_controls, u_charge, p_rise_charge,
     )

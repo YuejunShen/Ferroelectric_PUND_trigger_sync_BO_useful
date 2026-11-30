@@ -20,6 +20,19 @@ RUN_LOG_COLUMNS = ["logged_at", "run_timestamp", "device_name", "mode",
                    "rise_basis", "rise_points", "initial_random_measurements", "bo_steps",
                    "p_lower_relative_tolerance", "reference_interval", "sweep_label", "repeat_index",
                    "sweep_overrides_json", "output_directory"]
+# bo_history columns after the V/Measured_V ones, taken from the optimizer's
+# result row ("candidate" is written as an integer, blank outside confirmation).
+_HISTORY_COLUMNS = ("Work", "Work_NORM", "delta_P", "delta_P_NORM",
+                    "P_target", "P_lower_bound", "P_violation", "P_lower", "P_lower_NORM",
+                    "P_SCALE", "WORK_SCALE", "feasible", "phase", "phase_evaluation", "candidate")
+# "total_work" mode: Work = integral(V * I_P dt) over the P rise; U_charge =
+# integral(I_U dt) / area over U's rise + flat top (the constraint), U_target
+# its linear-rise reference, U_limit = U_target * (1 + u_charge_relative_tolerance);
+# P_rise_charge = integral(I_P dt) / area over the P rise (capacitive and
+# leakage charge included -- not the switched polarization alone).
+_TOTAL_WORK_HISTORY_COLUMNS = ("Work", "Work_NORM", "U_charge", "U_charge_NORM", "U_target", "U_limit",
+                               "P_rise_charge", "U_SCALE", "WORK_SCALE",
+                               "feasible", "phase", "phase_evaluation", "candidate")
 # Value given to a column for runs logged before that column existed.
 _RUN_LOG_LEGACY_DEFAULTS = {"rise_basis": "points", "reference_interval": 0}
 
@@ -90,6 +103,7 @@ def save_measurement(measurement: Measurement, iteration: int, result: dict, cfg
     trace_path, rise_path = _write_traces(measurement, cfg.output_directory,
                                           f"{cfg.run_timestamp}_iteration_{iteration:03d}")
     new_file = not cfg.history_file.exists()
+    columns = _TOTAL_WORK_HISTORY_COLUMNS if cfg.bo.mode == "total_work" else _HISTORY_COLUMNS
     with cfg.history_file.open("a", newline="") as handle:
         writer = csv.writer(handle)
         if new_file:
@@ -101,21 +115,12 @@ def save_measurement(measurement: Measurement, iteration: int, result: dict, cfg
                              # quantization, slew-rate limiting, cabling, ...).
                              *[f"V{i}" for i in range(measurement.proposed_control_voltages_v.size)],
                              *[f"Measured_V{i}" for i in range(measurement.measured_control_voltages_v.size)],
-                             "Work", "Work_NORM", "delta_P", "delta_P_NORM",
-                             "P_target", "P_lower_bound", "P_violation", "P_lower", "P_lower_NORM",
-                             "P_SCALE", "WORK_SCALE",
-                             "feasible", "phase", "phase_evaluation",
-                             # Confirmation phase only: which top protocol (1 = BO's best).
-                             "candidate"])
+                             # candidate: confirmation phase only, which top protocol (1 = BO's best).
+                             *columns])
         writer.writerow([iteration, trace_path.name, rise_path.name,
                          *measurement.proposed_control_voltages_v,
                          *measurement.measured_control_voltages_v,
-                         result["Work"], result["Work_NORM"],
-                         result["delta_P"], result["delta_P_NORM"], result["P_target"],
-                         result["P_lower_bound"], result["P_violation"], result["P_lower"], result["P_lower_NORM"],
-                         result["P_SCALE"], result["WORK_SCALE"],
-                         result["feasible"], result["phase"],
-                         result["phase_evaluation"],
+                         *[result[name] for name in columns[:-1]],
                          "" if pd.isna(result.get("candidate")) else int(result["candidate"])])
 
 
@@ -136,34 +141,41 @@ def _write_traces(measurement: Measurement, folder: Path, stem: str, prefix: str
     rise_path = folder / f"{prefix}rise_{stem}.csv"
     with rise_path.open("w", newline="") as handle:
         writer = csv.writer(handle)
+        # rise_current_a: I_P, nothing subtracted; rise_current_diff_a: I_P - I_U
+        # (a true PUND subtraction in "total_work" mode only for the linear rise).
         writer.writerow(["rise_time_s", "rise_voltage_v", "rise_voltage_measured_v",
-                         "rise_voltage_resistor_v", "rise_current_diff_a"])
+                         "rise_voltage_resistor_v", "rise_current_diff_a", "rise_current_a"])
         writer.writerows(zip(measurement.rise_time_s, measurement.rise_voltage_v,
                              measurement.rise_voltage_measured_v, measurement.rise_voltage_resistor_v,
-                             measurement.rise_current_diff_a))
+                             measurement.rise_current_diff_a, measurement.rise_current_a))
     return trace_path, rise_path
 
 
 def save_warmup_measurement(measurement: Measurement, index: int, cfg: ExperimentConfig) -> None:
     """One linear warm-up pulse: its trace/rise CSVs and a row of
-    warmup_<timestamp>.csv (Work, delta_P, measured knots), all in the run
-    folder's warmup/ subfolder. Not part of the BO history."""
+    warmup_<timestamp>.csv (Work, delta_P, measured knots; "total_work" mode
+    also U_charge and P_rise_charge), all in the run folder's warmup/
+    subfolder. Not part of the BO history."""
     folder = cfg.output_directory / "warmup"
     trace_path, rise_path = _write_traces(measurement, folder, f"{cfg.run_timestamp}_{index:03d}",
                                           prefix="warmup_")
     table_path = folder / f"warmup_{cfg.run_timestamp}.csv"
     new_file = not table_path.exists()
     knots = measurement.measured_control_voltages_v
+    total_work = cfg.bo.mode == "total_work"
     with table_path.open("a", newline="") as handle:
         writer = csv.writer(handle)
         if new_file:
             writer.writerow(["warmup", "logged_at", "trace_file", "rise_file",
                              *[f"V{i}" for i in range(measurement.proposed_control_voltages_v.size)],
-                             *[f"Measured_V{i}" for i in range(knots.size)], "Work", "delta_P"])
+                             *[f"Measured_V{i}" for i in range(knots.size)], "Work", "delta_P",
+                             *(["U_charge", "P_rise_charge"] if total_work else [])])
         writer.writerow([index, dt.datetime.now().isoformat(timespec="seconds"),
                          trace_path.name, rise_path.name,
                          *measurement.proposed_control_voltages_v, *knots,
-                         measurement.work_j, measurement.delta_p_c_per_m2])
+                         measurement.work_j, measurement.delta_p_c_per_m2,
+                         *([measurement.u_charge_c_per_m2, measurement.p_rise_charge_c_per_m2]
+                           if total_work else [])])
 
 
 def save_confirmation_summary(cfg: ExperimentConfig, summary) -> Path:
@@ -175,6 +187,8 @@ def save_confirmation_summary(cfg: ExperimentConfig, summary) -> Path:
 # History columns that depend on the linear-rise reference, not just on the row's own measurement.
 _REFERENCED_COLUMNS = ("Work_NORM", "delta_P_NORM", "P_target", "P_lower_bound", "P_violation",
                        "P_lower_NORM", "P_SCALE", "WORK_SCALE", "feasible")
+_TOTAL_WORK_REFERENCED_COLUMNS = ("Work_NORM", "U_charge_NORM", "U_target", "U_limit",
+                                  "U_SCALE", "WORK_SCALE", "feasible")
 
 
 def rewrite_history_references(cfg: ExperimentConfig, data) -> None:
@@ -186,9 +200,10 @@ def rewrite_history_references(cfg: ExperimentConfig, data) -> None:
         reader = csv.DictReader(handle)
         columns = reader.fieldnames
         rows = list(reader)
+    referenced = _TOTAL_WORK_REFERENCED_COLUMNS if cfg.bo.mode == "total_work" else _REFERENCED_COLUMNS
     for row in rows:
         current = data.loc[int(row["evaluation"])]
-        for name in _REFERENCED_COLUMNS:
+        for name in referenced:
             row[name] = current[name]
     temporary = cfg.history_file.with_suffix(".tmp")
     with temporary.open("w", newline="") as handle:

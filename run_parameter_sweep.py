@@ -20,6 +20,7 @@ recording when it started and every parameter above.
 """
 
 import dataclasses
+import datetime as dt
 import itertools
 from pathlib import Path
 
@@ -40,7 +41,7 @@ SWEEP = {
     "bo.rise_points": 8,
     "waveform.rise_basis": "bernstein",
     # Rounded to 10 ns = whole samples at 100 MSa/s (build_pund_waveform refuses fractions).
-    "waveform.rise_time_s": np.round(np.logspace(np.log10(1e-6), np.log10(10e-6), num=7), 8),
+    "waveform.rise_time_s": np.round(np.logspace(np.log10(1e-6), np.log10(100e-6), num=12), 8),
     # Sets the P/U flat top, the reset pulse and the linear rise's end together.
     "waveform.amplitude_v": [1.2],
 }
@@ -52,9 +53,10 @@ REPEATS = 5
 # reproduces config.py's 1.2 V -> 1.3 V). None: config.py's value.
 BO_MAX_ABOVE_POSITIVE_V: float | None = 0.25
 # Every run in this sweep is grouped under one subfolder of today's usual
-# data_mother_path (config.py) -- e.g. D:\Ferroelectric_BTO_optimization\
-# 20260907\rise_points_scan\ -- instead of scattered across separate
-# per-run folders, so the whole sweep and its convergence plot live together.
+# data_mother_path (config.py), named SWEEP_NAME + the sweep's start time --
+# e.g. D:\Ferroelectric_BTO_optimization\20260907\rise_points_scan_1513\ --
+# so the whole sweep and its summary plots live together, and a second sweep
+# with the same name on the same day gets its own folder instead of mixing in.
 SWEEP_NAME = "rise_time_amplitude_scan"
 # Resume a stopped sweep: start at this run number (as printed in
 # "=== Run N/total ===", earlier runs are skipped) and write into the
@@ -66,7 +68,7 @@ RESUME_FOLDER = None
 # SWEEP_FOLDER, e.g. copied over from a stopped sweep with identical settings.
 # For a new sweep: set().
 SKIP_RUNS: set[int] = set()
-SWEEP_FOLDER = RESUME_FOLDER or ExperimentConfig().data_mother_path / SWEEP_NAME
+SWEEP_FOLDER = RESUME_FOLDER or ExperimentConfig().data_mother_path / f"{SWEEP_NAME}_{dt.datetime.now():%H%M}"
 
 
 def _set_nested(cfg, dotted_path: str, value):
@@ -138,7 +140,7 @@ def _validate_all() -> None:
         cfg = _build(combo, repeat=1)
         linear = np.linspace(cfg.waveform.linear_minimum_voltage_v,
                              cfg.waveform.linear_maximum_voltage_v, cfg.bo.rise_points)
-        build_pund_waveform(linear, cfg.waveform)
+        build_pund_waveform(linear, cfg.waveform, cfg.bo.mode == "total_work")
 
 
 def _default_x_column() -> str | None:

@@ -106,20 +106,34 @@ class ControlPanel:
     def update(self, measurement, result, next_voltages_v, iteration):
         if not self.enabled:
             return
+        total_work = self.cfg.bo.mode == "total_work"
         self.ax_voltage.clear()
-        self.ax_voltage.plot(measurement.rise_time_s * 1e6, measurement.rise_voltage_v, color="tab:blue")
-        self.ax_voltage.set(title="Measured voltage (rise window)", xlabel="Rise time (us)", ylabel="Voltage (V)")
+        if total_work:
+            # The whole captured trace: reset, P (shaped, no top) and U (linear + top).
+            self.ax_voltage.plot(measurement.time_s * 1e6, measurement.voltage_v, color="tab:blue")
+            self.ax_voltage.set(title="Measured voltage (whole trace)", xlabel="Time (us)", ylabel="Voltage (V)")
+        else:
+            self.ax_voltage.plot(measurement.rise_time_s * 1e6, measurement.rise_voltage_v, color="tab:blue")
+            self.ax_voltage.set(title="Measured voltage (rise window)", xlabel="Rise time (us)",
+                                ylabel="Voltage (V)")
         self.ax_voltage.grid(True, alpha=0.3)
 
         self.ax_current.clear()
-        self.ax_current.plot(measurement.rise_time_s * 1e6, measurement.rise_current_diff_a,
-                             color="tab:green", label="Subtracted current I1-I2")
-        self.ax_current.set(title="Subtracted current (rise window)", xlabel="Rise time (us)", ylabel="Current (A)")
+        if total_work:
+            self.ax_current.plot(measurement.time_s * 1e6, measurement.current_a,
+                                 color="tab:green", label="Measured current (nothing subtracted)")
+            self.ax_current.set(title="Measured current (whole trace)", xlabel="Time (us)", ylabel="Current (A)")
+        else:
+            self.ax_current.plot(measurement.rise_time_s * 1e6, measurement.rise_current_diff_a,
+                                 color="tab:green", label="Subtracted current I1-I2")
+            self.ax_current.set(title="Subtracted current (rise window)", xlabel="Rise time (us)",
+                                ylabel="Current (A)")
         self.ax_current.grid(True, alpha=0.3)
         self.ax_current.legend(loc="best")
 
         self.works.append(float(result["Work"]))
-        self.deltas_p.append(float(result["delta_P"]))
+        # "total_work": the U charge (the constraint) instead of delta_P.
+        self.deltas_p.append(float(result["U_charge" if total_work else "delta_P"]))
         # Green: delta_P reached the target, or fell short only within the
         # measurement noise (bo.py "delta_P_ok", the confirmation-candidate rule).
         self.feasible.append(bool(result.get("delta_P_ok", result["feasible"])))
@@ -135,24 +149,40 @@ class ControlPanel:
         colors = ["tab:green" if value else "tab:red" for value in self.feasible]
         self.ax_history.plot(indices, self.works, color="0.5", linewidth=1)
         self.ax_history.scatter(indices, self.works, c=colors, s=24)
-        self.ax_history.set(title="Work history (green = delta_P >= target within noise)",
-                            xlabel="Evaluation", ylabel="Work = Integral V*I_diff dt (J)")
+        if total_work:
+            self.ax_history.set(title="Total work history (green = U charge <= limit)",
+                                xlabel="Evaluation", ylabel="Work = Integral V*I_P dt over P rise (J)")
+        else:
+            self.ax_history.set(title="Work history (green = delta_P >= target within noise)",
+                                xlabel="Evaluation", ylabel="Work = Integral V*I_diff dt (J)")
         self.ax_history.tick_params(axis="y", colors="0.25")
         self.ax_history.grid(True, alpha=0.3)
-        self.ax_charge.plot(indices, self.deltas_p, color="tab:purple", marker="o",
-                            markersize=3, label="Measured delta_P")
-        self.ax_charge.axhline(float(result["P_target"]), color="tab:red",
-                               linestyle="--", label="Target delta_P")
-        if "P_noise_floor" in result:
-            self.ax_charge.axhline(float(result["P_noise_floor"]), color="tab:green", linestyle=":",
-                                   label="Target - measurement noise")
-        self.ax_charge.set_ylabel("delta_P (C/m^2)", color="tab:purple")
+        if total_work:
+            self.ax_charge.plot(indices, self.deltas_p, color="tab:purple", marker="o",
+                                markersize=3, label="Measured U charge")
+            self.ax_charge.axhline(float(result["U_target"]), color="tab:red",
+                                   linestyle="--", label="Linear-rise U charge")
+            self.ax_charge.axhline(float(result["U_limit"]), color="tab:green", linestyle=":",
+                                   label="Limit (linear * (1 + tolerance))")
+            self.ax_charge.set_ylabel("U charge, rise + top (C/m^2)", color="tab:purple")
+            status = (f"Evaluation {iteration} | {result['phase']} | "
+                      f"U_charge={result['U_charge']:.4g} C/m^2 | limit={result['U_limit']:.4g} C/m^2 | "
+                      f"feasible={result['feasible']}")
+        else:
+            self.ax_charge.plot(indices, self.deltas_p, color="tab:purple", marker="o",
+                                markersize=3, label="Measured delta_P")
+            self.ax_charge.axhline(float(result["P_target"]), color="tab:red",
+                                   linestyle="--", label="Target delta_P")
+            if "P_noise_floor" in result:
+                self.ax_charge.axhline(float(result["P_noise_floor"]), color="tab:green", linestyle=":",
+                                       label="Target - measurement noise")
+            self.ax_charge.set_ylabel("delta_P (C/m^2)", color="tab:purple")
+            status = (f"Evaluation {iteration} | {result['phase']} | "
+                      f"delta_P={result['delta_P']:.4g} C/m^2 | target={result['P_target']:.4g} C/m^2 | "
+                      f"feasible={result['feasible']}")
         self.ax_charge.tick_params(axis="y", colors="tab:purple")
         self.ax_charge.legend(loc="lower left")
 
-        status = (f"Evaluation {iteration} | {result['phase']} | "
-                  f"delta_P={result['delta_P']:.4g} C/m^2 | target={result['P_target']:.4g} C/m^2 | "
-                  f"feasible={result['feasible']}")
         self.show_next(next_voltages_v, status)
 
     def finish(self, block: bool = True):

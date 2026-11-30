@@ -43,10 +43,10 @@ from waveform import build_pund_waveform
 # gap1 = gap2 values to test. Upper limit: the whole waveform must fit in
 # maximum_arb_points at sample_rate_hz (1e6 points at 100 MSa/s = 10 ms), and
 # the scope captures it at scope_time_step_s (1 ns -> 1e5 points per 100 us).
-GAPS_S = np.logspace(np.log10(10e-9), np.log10(1e-3), num=50)
+GAPS_S = np.logspace(np.log10(10e-9), np.log10(1e-3), num=20)
 ROUNDS = 3
 # Amplitudes to scan, in this order within every round (each block: warm-up + all gaps once).
-AMPLITUDES_V: list[float] = [1.0,1.2,1.8]
+AMPLITUDES_V: list[float] = [1.2]
 # Rise applied in every measurement: None = the linear rise (to each
 # amplitude), or a list of rise_points control voltages (e.g. a confirmed
 # best protocol's V0..Vn), applied unchanged at every amplitude.
@@ -64,6 +64,45 @@ def _protocol(cfg: ExperimentConfig) -> np.ndarray:
     return linear_ramp(cfg) if PROTOCOL_V is None else np.asarray(PROTOCOL_V, dtype=float)
 
 
+class _StopRequested(Exception):
+    """Raised between measurements once "Stop safely" was clicked."""
+
+
+class _StopWindow:
+    """Small "Stop safely" window, as in the BO and drift runs. The click is
+    only acted on between measurements -- apply_rise_and_measure() always
+    closes its own AWG/scope sessions before returning -- so the instruments
+    are never cut off mid-transfer and stay reconnectable."""
+
+    def __init__(self):
+        from matplotlib.widgets import Button
+
+        self.requested = False
+        plt.ion()
+        self.figure = plt.figure(figsize=(3.5, 1.2))
+        self.figure.canvas.manager.set_window_title("Relaxation test")
+        self.button = Button(self.figure.add_axes([0.1, 0.15, 0.8, 0.7]), "Stop safely",
+                             color="tab:red", hovercolor="0.9")
+        self.button.on_clicked(self._on_click)
+        plt.pause(0.01)
+
+    def _on_click(self, _event):
+        self.requested = True
+        self.button.label.set_text("Stopping after this\nmeasurement...")
+        self.button.ax.set_facecolor("0.8")
+        self.figure.canvas.draw_idle()
+
+    def check(self) -> None:
+        """Handle a pending click; raise _StopRequested if it was a stop."""
+        plt.pause(0.01)
+        if self.requested:
+            raise _StopRequested
+
+    def close(self) -> None:
+        plt.close(self.figure)
+        plt.ioff()
+
+
 def run_relaxation(cfg: ExperimentConfig) -> Path:
     sample_rate = cfg.waveform.sample_rate_hz
     gaps = sorted({round(gap * sample_rate) / sample_rate for gap in GAPS_S})
@@ -78,6 +117,7 @@ def run_relaxation(cfg: ExperimentConfig) -> Path:
           f"{ROUNDS} round(s). Log: {log_path}")
     rng = np.random.default_rng(cfg.bo.random_seed)
     warmup = 0  # numbers the warm-up files across all amplitudes
+    stop_window = _StopWindow()
     try:
         with log_path.open("w", newline="") as handle:
             writer = csv.writer(handle)
@@ -95,6 +135,7 @@ def run_relaxation(cfg: ExperimentConfig) -> Path:
                             save_warmup_measurement(measurement, warmup, at_amplitude)
                         print(f"Round {round_index}/{ROUNDS}, {amplitude:g} V warm-up "
                               f"{repeat}/{repeats}: delta_P={measurement.delta_p_c_per_m2:.6g} C/m^2")
+                        stop_window.check()
                     for gap in rng.permutation(gaps):
                         measurement = apply_rise_and_measure(_protocol(at_amplitude), _with(cfg, amplitude, gap))
                         trace_path, rise_path = _write_traces(
@@ -106,9 +147,13 @@ def run_relaxation(cfg: ExperimentConfig) -> Path:
                         handle.flush()
                         print(f"{amplitude:g} V, round {round_index}/{ROUNDS}, gap {gap * 1e9:g} ns: "
                               f"delta_P={measurement.delta_p_c_per_m2:.6g} C/m^2, Work={measurement.work_j:.6g} J")
+                        stop_window.check()
+    except _StopRequested:
+        print("Stop requested -- ended cleanly after the last measurement.")
     except KeyboardInterrupt:
         print("\nRelaxation test stopped by user (Ctrl+C).")
     finally:
+        stop_window.close()
         ArbGenerator(cfg).output(False)
         print("AWG output confirmed off.")
     return log_path

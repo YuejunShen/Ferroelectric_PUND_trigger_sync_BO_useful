@@ -66,6 +66,8 @@ class ArbGenerator:
             _check_errors(fg, f"SOURCE:DATA:ARBITRARY {self.ARB_NAME} (upload)")
             for command in (f"FUNC:ARB {self.ARB_NAME}",
                             "FUNC ARB",
+                            # Filter before the sample rate: OFF lowers the maximum rate.
+                            f"FUNC:ARB:FILT {self.cfg.waveform.arb_filter}",
                             f"FUNC:ARB:SRATE {waveform.sample_rate_hz:.12g}",
                             "OUTP:SYNC ON",
                             "VOLT:UNIT VPP",

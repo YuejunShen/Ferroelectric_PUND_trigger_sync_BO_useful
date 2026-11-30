@@ -1,6 +1,9 @@
 """Xopt constrained-EI optimizer for the PUND rise shape, adapted from
 test1_trigger_sync/bo.py: minimizes switching work subject to the measured
-change of polarization staying at or above the linear-rise reference."""
+change of polarization staying at or above the linear-rise reference.
+Mode "total_work" instead minimizes the total P-rise energy subject to the U
+pulse's charge staying at most slightly above the linear-rise reference's
+(see BOConfig.mode)."""
 
 from dataclasses import dataclass, field
 from contextlib import nullcontext
@@ -68,8 +71,12 @@ class BayesianRiseOptimizer:
     # Not None once the extra random shapes ran out with no row meeting the BO
     # bound: the constraint is lowered to the closest delta_P_NORM reached (see propose).
     _threshold_cap: float | None = field(default=None, init=False, repr=False)
-    # (evaluation index, Work, delta_P) of the linear-rise reference; see _fit_reference.
+    # (evaluation index, Work, delta_P -- U_charge in "total_work") of the
+    # linear-rise reference; see _fit_reference.
     _reference: tuple | None = field(default=None, init=False, repr=False)
+    # "total_work": BO's bound on U_charge_NORM (1 + u_charge_relative_tolerance,
+    # raised by _relax_constraint if nothing reaches it).
+    u_norm_threshold: float | None = field(default=None, init=False)
 
     def __post_init__(self):
         if ExpectedImprovementGenerator is None:
@@ -77,6 +84,10 @@ class BayesianRiseOptimizer:
         if Version(xopt.__version__) < Version("3.2.1"):
             raise RuntimeError(f"Xopt {xopt.__version__} is unsupported; use .\\run_in_xopt_env.ps1")
         self.input_names = [f"V{i}" for i in range(self.bo_cfg.rise_points)]
+        self._total_work = self.bo_cfg.mode == "total_work"
+        # The measured quantity the constraint is on, and what the linear
+        # references give the target of.
+        self._constraint = "U_charge" if self._total_work else "delta_P"
         self._rng = np.random.default_rng(self.bo_cfg.random_seed)
         n_initial = self.bo_cfg.linear_repeats + self.bo_cfg.initial_random_measurements
         self._linear_slots = np.zeros(n_initial, dtype=bool)
@@ -113,11 +124,29 @@ class BayesianRiseOptimizer:
                 vocs=self.vocs,
                 reference_point={"Work_NORM": 1.0, "delta_P_NORM": self.p_lower_norm_threshold},
             )
-        else:
+        elif self._total_work:
+            if self.bo_cfg.constraint_transform == "log_deficit":
+                constraint = {"U_excess_LOG": ["LESS_THAN", float(self._log_excess(self.u_norm_threshold))]}
+            else:
+                constraint = {"U_charge_NORM": ["LESS_THAN", self.u_norm_threshold]}
             self.vocs = VOCS(
                 variables=variables,
                 objectives={"Work_NORM": "MINIMIZE"},
-                constraints={"P_lower_NORM": ["GREATER_THAN", self.p_lower_norm_threshold]},
+                constraints=constraint,
+                observables=["Work", "U_charge"],
+            )
+            generator = ExpectedImprovementGenerator(vocs=self.vocs)
+        else:
+            if self.bo_cfg.constraint_transform == "log_deficit":
+                # Same feasibility rule (P_lower_NORM >= threshold), expressed
+                # on the stretched scale -- see BOConfig.constraint_transform.
+                constraint = {"P_deficit_LOG": ["LESS_THAN", float(self._log_deficit(self.p_lower_norm_threshold))]}
+            else:
+                constraint = {"P_lower_NORM": ["GREATER_THAN", self.p_lower_norm_threshold]}
+            self.vocs = VOCS(
+                variables=variables,
+                objectives={"Work_NORM": "MINIMIZE"},
+                constraints=constraint,
                 observables=["Work", "delta_P", "delta_P_NORM", "P_violation"],
             )
             generator = ExpectedImprovementGenerator(vocs=self.vocs)
@@ -126,6 +155,19 @@ class BayesianRiseOptimizer:
         generator.numerical_optimizer.max_iter = self.bo_cfg.max_iter
         generator.numerical_optimizer.max_time = self.bo_cfg.max_time_s
         self._generator = generator
+
+    def _log_deficit(self, delta_p_norm):
+        """log(max(1 + c - delta_P_NORM, c / 10)): decreasing in delta_P_NORM,
+        stretched near saturation; above 1 + 0.9 c (comfortably feasible) it is flat."""
+        c = self.bo_cfg.constraint_log_offset
+        return np.log(np.maximum(1.0 + c - np.asarray(delta_p_norm, dtype=float), c / 10.0))
+
+    def _log_excess(self, u_charge_norm):
+        """"total_work": log(max(U_charge_NORM - 1 + c, c / 10)), _log_deficit
+        mirrored -- increasing in U_charge_NORM, stretched near the fully
+        switched floor (~1); below 1 - 0.9 c it is flat."""
+        c = self.bo_cfg.constraint_log_offset
+        return np.log(np.maximum(np.asarray(u_charge_norm, dtype=float) - 1.0 + c, c / 10.0))
 
     def _linear_shape(self):
         return np.linspace(self.waveform_cfg.linear_minimum_voltage_v,
@@ -152,7 +194,7 @@ class BayesianRiseOptimizer:
             return self._rng.uniform(low, high, self.bo_cfg.rise_points)
         if self._is_reference(count):
             return self._linear_shape()
-        if self.bo_cfg.mode == "optimize" and not self._has_feasible():
+        if self.bo_cfg.mode in ("optimize", "total_work") and not self._has_feasible():
             # Constrained EI needs at least one feasible row; Xopt raises otherwise.
             if len(self._extra_random) >= self.bo_cfg.max_extra_random_measurements:
                 self._relax_constraint()
@@ -174,6 +216,14 @@ class BayesianRiseOptimizer:
         bound to the closest delta_P_NORM reached so far, so constrained EI can
         run and searches for lower Work at that switching."""
         searched = self.data[~self.data["phase"].isin(LINEAR_PHASES + CONFIRMATION_PHASES)]
+        if self._total_work:
+            self._threshold_cap = float(searched["U_charge_NORM"].min())
+            self.u_norm_threshold = max(self.u_norm_threshold, self._threshold_cap)
+            print(f"No shape met the BO bound after {len(self._extra_random)} extra random shapes -- "
+                  f"raising it to the closest reached, U_charge_NORM <= {self.u_norm_threshold:.5f}")
+            self._make_generator()
+            self._generator.add_data(self.data)
+            return
         self._threshold_cap = float(searched["P_lower_NORM"].max())
         self.p_lower_norm_threshold = min(self.p_lower_norm_threshold, self._threshold_cap)
         print(f"No shape met the BO bound after {len(self._extra_random)} extra random shapes -- "
@@ -208,7 +258,7 @@ class BayesianRiseOptimizer:
         # waveform.build_pund_waveform's exact range check would reject.
         return np.clip(shape, low, high)
 
-    def observe(self, proposed_voltages_v, work_j, delta_p_c_per_m2):
+    def observe(self, proposed_voltages_v, work_j, delta_p_c_per_m2, u_charge=None, p_rise_charge=None):
         # The GP is fit against what was proposed/commanded, not the
         # independently measured-at-knot-times voltage (see measurement.py's
         # Measurement.measured_control_voltages_v) -- otherwise measurement
@@ -235,7 +285,7 @@ class BayesianRiseOptimizer:
             else:
                 phase = "BO optimization"
             phase_evaluation = int(np.count_nonzero(self.data["phase"] == phase)) + 1
-        self._append(protocol, work_j, delta_p_c_per_m2, phase, phase_evaluation)
+        self._append(protocol, work_j, delta_p_c_per_m2, u_charge, p_rise_charge, phase, phase_evaluation)
         if evaluation == n_initial - 1 or phase == "linear reference":
             # Initial phase over, or the drift reference just moved: hand
             # every (re)normalized row to a fresh generator.
@@ -245,11 +295,14 @@ class BayesianRiseOptimizer:
             self._generator.add_data(self.data.loc[[evaluation]])
         return self.data.loc[evaluation].to_dict()
 
-    def _append(self, protocol, work_j, delta_p_c_per_m2, phase, phase_evaluation, candidate=None):
+    def _append(self, protocol, work_j, delta_p_c_per_m2, u_charge, p_rise_charge, phase, phase_evaluation,
+                candidate=None):
         evaluation = len(self.data)
         row = dict(zip(self.input_names, protocol))
         row.update({"Work": float(work_j), "delta_P": float(delta_p_c_per_m2),
                     "phase": phase, "phase_evaluation": phase_evaluation, "candidate": candidate})
+        if self._total_work:
+            row.update({"U_charge": float(u_charge), "P_rise_charge": float(p_rise_charge)})
         self.data = pd.concat([self.data, pd.DataFrame([row], index=[evaluation])])
         if phase in LINEAR_PHASES:
             self._fit_reference()
@@ -269,11 +322,16 @@ class BayesianRiseOptimizer:
         the linear rise, closest to the target first."""
         rows = self.data[~self.data["phase"].isin(LINEAR_PHASES + CONFIRMATION_PHASES)]
         feasible = rows["feasible"].astype(bool)
-        reached = rows[feasible].sort_values("Work_NORM").assign(selected_by="delta_P >= target")
-        near = rows[~feasible & rows["delta_P_ok"].astype(bool) & (rows["Work_NORM"] < 1.0)]
-        near = near.sort_values("delta_P_NORM", ascending=False).assign(
-            selected_by=f"within noise below target (<= {100 * self.delta_p_allowance:.3f} %), Work < linear")
-        rows = pd.concat([reached, near])
+        if self._total_work:
+            # One rule only: U_charge <= reference * (1 + u_charge_relative_tolerance).
+            rows = rows[feasible].sort_values("Work_NORM").assign(
+                selected_by=f"U_charge <= linear * {1 + self.bo_cfg.u_charge_relative_tolerance:g}")
+        else:
+            reached = rows[feasible].sort_values("Work_NORM").assign(selected_by="delta_P >= target")
+            near = rows[~feasible & rows["delta_P_ok"].astype(bool) & (rows["Work_NORM"] < 1.0)]
+            near = near.sort_values("delta_P_NORM", ascending=False).assign(
+                selected_by=f"within noise below target (<= {100 * self.delta_p_allowance:.3f} %), Work < linear")
+            rows = pd.concat([reached, near])
         rows = rows[~rows[self.input_names].round(6).duplicated()].head(self.bo_cfg.confirm_top)
         return rows.assign(source_evaluation=rows.index,
                            candidate=np.arange(1, len(rows) + 1)).reset_index(drop=True)
@@ -293,13 +351,14 @@ class BayesianRiseOptimizer:
         plan.append((self._linear_shape(), None))
         return plan
 
-    def observe_confirmation(self, proposed_voltages_v, work_j, delta_p_c_per_m2, candidate):
+    def observe_confirmation(self, proposed_voltages_v, work_j, delta_p_c_per_m2, candidate,
+                             u_charge=None, p_rise_charge=None):
         """Record one confirmation-phase measurement (candidate None: its
         linear reference). The BO generator is not updated any more."""
         phase = "confirmation reference" if candidate is None else "confirmation"
         phase_evaluation = int(np.count_nonzero(self.data["phase"] == phase)) + 1
         self._append(np.asarray(proposed_voltages_v, dtype=float), work_j, delta_p_c_per_m2,
-                     phase, phase_evaluation, candidate)
+                     u_charge, p_rise_charge, phase, phase_evaluation, candidate)
         return self.data.iloc[-1].to_dict()
 
     def confirmation_summary(self, candidates):
@@ -308,28 +367,35 @@ class BayesianRiseOptimizer:
         mean Work_NORM among candidates whose mean delta_P_NORM reaches the
         target minus the measurement noise (1 - delta_p_allowance, the same
         tolerance as candidate selection), then the ones that do not.
+        "total_work": U_charge_NORM instead, meeting the target when its mean
+        is <= 1 + u_charge_relative_tolerance.
         Renormalized against the final reference, so call it after the last
         measurement."""
         repeats = self.data[self.data["phase"] == "confirmation"]
         repeats = repeats.assign(candidate=repeats["candidate"].astype(int))
         source = self.data.loc[candidates["source_evaluation"]]
+        norm = f"{self._constraint}_NORM"
         summary = candidates[["candidate", "source_evaluation", "selected_by", *self.input_names]].assign(
             bo_Work_NORM=source["Work_NORM"].to_numpy(),
-            bo_delta_P_NORM=source["delta_P_NORM"].to_numpy())
+            **{f"bo_{norm}": source[norm].to_numpy()})
         grouped = repeats.groupby("candidate")
         stats = pd.DataFrame({
             "n": grouped.size(),
             "Work_NORM_mean": grouped["Work_NORM"].mean(),
             "Work_NORM_std": grouped["Work_NORM"].std(),
-            "delta_P_NORM_mean": grouped["delta_P_NORM"].mean(),
-            "delta_P_NORM_std": grouped["delta_P_NORM"].std(),
+            f"{norm}_mean": grouped[norm].mean(),
+            f"{norm}_std": grouped[norm].std(),
             "feasible_fraction": grouped["feasible"].mean(),
         })
         summary = summary.join(stats, on="candidate")
         summary["Work_NORM_sem"] = summary["Work_NORM_std"] / np.sqrt(summary["n"])
         summary["work_reduction_pct"] = 100.0 * (1.0 - summary["Work_NORM_mean"])
-        summary["delta_P_NORM_floor"] = 1.0 - self.delta_p_allowance
-        summary["meets_target"] = summary["delta_P_NORM_mean"] >= summary["delta_P_NORM_floor"]
+        if self._total_work:
+            summary["U_charge_NORM_limit"] = 1.0 + self.bo_cfg.u_charge_relative_tolerance
+            summary["meets_target"] = summary["U_charge_NORM_mean"] <= summary["U_charge_NORM_limit"]
+        else:
+            summary["delta_P_NORM_floor"] = 1.0 - self.delta_p_allowance
+            summary["meets_target"] = summary["delta_P_NORM_mean"] >= summary["delta_P_NORM_floor"]
         summary = summary.sort_values(["meets_target", "Work_NORM_mean"], ascending=[False, True])
         return summary.assign(rank=np.arange(1, len(summary) + 1)).reset_index(drop=True)
 
@@ -340,7 +406,10 @@ class BayesianRiseOptimizer:
 
     def _has_feasible(self):
         """True if any row meets the BO delta_P constraint, by Xopt's own rule
-        (P_lower_NORM >= p_lower_norm_threshold)."""
+        (P_lower_NORM >= p_lower_norm_threshold; "total_work": U_charge_NORM
+        <= u_norm_threshold)."""
+        if self._total_work:
+            return bool((self.data["U_charge_NORM"] <= self.u_norm_threshold).any())
         return bool((self.data["P_lower_NORM"] >= self.p_lower_norm_threshold).any())
 
     def _fit_reference(self):
@@ -352,7 +421,7 @@ class BayesianRiseOptimizer:
         row is compared against the device as it was when it was measured."""
         linear = self.data[self.data["phase"].isin(LINEAR_PHASES)]
         work = linear["Work"].to_numpy(dtype=float)
-        delta_p = linear["delta_P"].to_numpy(dtype=float)
+        delta_p = linear[self._constraint].to_numpy(dtype=float)
         if self.bo_cfg.reference_interval == 0:
             evaluations, work, delta_p = np.zeros(1), np.array([work.mean()]), np.array([delta_p.mean()])
         else:
@@ -367,7 +436,15 @@ class BayesianRiseOptimizer:
         relative to P_TARGET, as a fraction of |P_TARGET|: negative LOOSENS,
         positive TIGHTENS, 0.0 puts it exactly at P_TARGET ("optimize": the
         feasibility bound; "pareto": the reference delta_P). Normalized, that
-        boundary is the same for every row however far the reference drifts."""
+        boundary is the same for every row however far the reference drifts.
+        "total_work": delta_p is the reference U_charge; only the Work scale
+        and u_norm_threshold are set."""
+        if self._total_work:
+            self.work_scale = abs(work_j) if work_j != 0.0 else 1.0
+            self.u_norm_threshold = 1.0 + self.bo_cfg.u_charge_relative_tolerance
+            if self._threshold_cap is not None:  # raised by _relax_constraint
+                self.u_norm_threshold = max(self.u_norm_threshold, self._threshold_cap)
+            return
         self.p_target = delta_p
         self.p_lower_bound = self.p_target + self.bo_cfg.p_lower_relative_tolerance * abs(self.p_target)
         self.p_scale = abs(self.p_target) if self.p_target != 0.0 else 1.0
@@ -381,6 +458,8 @@ class BayesianRiseOptimizer:
         row's own reference (see _fit_reference)."""
         evaluations, work_reference, p_reference = self._reference
         at = data.index.to_numpy(dtype=float)
+        if self._total_work:
+            return self._normalized_total_work(data, at, evaluations, work_reference, p_reference)
         p_target = np.interp(at, evaluations, p_reference)
         work_target = np.interp(at, evaluations, work_reference)
         p_scale = np.where(p_target != 0.0, np.abs(p_target), 1.0)
@@ -401,6 +480,7 @@ class BayesianRiseOptimizer:
             P_violation=np.maximum(p_lower_bound - delta_p, 0.0),
             P_lower=delta_p,
             P_lower_NORM=delta_p_norm,
+            P_deficit_LOG=self._log_deficit(delta_p_norm),
             P_SCALE=p_scale,
             WORK_SCALE=work_scale,
             # "feasible" reports whether delta_P reached the true physical
@@ -411,6 +491,28 @@ class BayesianRiseOptimizer:
             feasible=delta_p >= p_target,
             P_noise_floor=p_target * (1.0 - self.delta_p_allowance),
             delta_P_ok=delta_p_norm >= 1.0 - self.delta_p_allowance,
+        )
+
+    def _normalized_total_work(self, data, at, evaluations, work_reference, u_reference):
+        """_normalized for "total_work": Work and U_charge against each row's
+        own linear-rise reference. feasible uses u_charge_relative_tolerance
+        itself; BO's bound (u_norm_threshold) only differs from it once raised
+        by _relax_constraint."""
+        work_target = np.interp(at, evaluations, work_reference)
+        u_target = np.interp(at, evaluations, u_reference)
+        work_scale = np.where(work_target != 0.0, np.abs(work_target), 1.0)
+        u_scale = np.where(u_target != 0.0, np.abs(u_target), 1.0)
+        u_charge_norm = data["U_charge"].to_numpy(dtype=float) / u_scale
+        limit = 1.0 + self.bo_cfg.u_charge_relative_tolerance
+        return data.assign(
+            Work_NORM=data["Work"].to_numpy(dtype=float) / work_scale,
+            U_charge_NORM=u_charge_norm,
+            U_target=u_target,
+            U_limit=u_target * limit,
+            U_excess_LOG=self._log_excess(u_charge_norm),
+            U_SCALE=u_scale,
+            WORK_SCALE=work_scale,
+            feasible=u_charge_norm <= limit,
         )
 
 

@@ -26,6 +26,7 @@ The AWG output is off during the wait.
 """
 
 import dataclasses
+import datetime as dt
 import time
 
 from config import ExperimentConfig
@@ -48,7 +49,9 @@ WAIT_BETWEEN_SETTINGS_S: float = 3600*2
 # the device rest after whatever ran before this sweep). False: start at once.
 WAIT_BEFORE_FIRST: bool = False
 SWEEP_NAME = "drift_sweep"
-SWEEP_FOLDER = ExperimentConfig().data_mother_path / SWEEP_NAME
+# SWEEP_NAME + the sweep's start time (e.g. drift_sweep_1513), so two sweeps
+# on the same day get separate folders.
+SWEEP_FOLDER = ExperimentConfig().data_mother_path / f"{SWEEP_NAME}_{dt.datetime.now():%H%M}"
 
 DRIFT_PREFIX = "drift."
 

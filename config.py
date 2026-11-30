@@ -31,7 +31,7 @@ class InstrumentConfig:
 
 @dataclass(frozen=True)
 class DeviceConfig:
-    device_name: str = "BTO_PLD220_23"
+    device_name: str = "BTO_PLD219_2"
     electrode_area_m2: float = (20e-6) ** 2
     current_preamplifier_gain_a_per_v: float = 1.0 / 50.0
     use_current_amplifier: bool = False
@@ -46,8 +46,12 @@ class DeviceConfig:
 
 @dataclass(frozen=True)
 class PUNDWaveformConfig:
-    sample_rate_hz: float = 10e7
-    pulse_width_s: float = 2e-6  # P and U flat top (always identical)
+    sample_rate_hz: float = 100e6
+    # AWG ARB filter (FUNC:ARB:FILT): "STEP" (33511B default, no overshoot, slowest
+    # edges ~20 ns), "NORM" (fastest edges ~10 ns, some overshoot), "OFF" (no
+    # filter, ~10 ns edges; the AWG then refuses sample_rate_hz above 62.5e6).
+    arb_filter: str = "STEP"
+    pulse_width_s: float = 2e-6  # P and U flat top (always identical); "total_work" mode: U only
     # Reset (negative) pulse flat top, independent of the P/U width.
     # None = 2 * pulse_width_s (the behaviour before this setting existed).
     reset_pulse_width_s: float | None = 4e-6
@@ -55,15 +59,15 @@ class PUNDWaveformConfig:
     other_ramp_time_s: float | None = 10e-9  # reset rise/fall and P/U falls; None = rise_time_s
     pre_baseline_s: float = 2e-6
     post_baseline_s: float = 2e-6
-    gap1_s: float = 0.2e-6
-    gap2_s: float = 0.2e-6
+    gap1_s: float = 1e-6
+    gap2_s: float = 1e-6
     # One amplitude for the whole PUND: the P/U flat top (+), the reset pulse
     # (-), and the end of the linear reference rise (+) -- see the properties
     # below. Must fully pole the device.
     amplitude_v: float = 1.2
     rise_basis: str = "points"  # "points" (linear interpolation) or "bernstein" (polynomial)
     linear_minimum_voltage_v: float = 0.0
-    minimum_voltage_v: float = -0.1  # BO lower bound
+    minimum_voltage_v: float = -0.0  # BO lower bound
     maximum_voltage_v: float = 1.3  # BO upper bound
     safety_max_voltage_v: float = 2.0  # hard ceiling, independent of the BO search bounds
     maximum_arb_points: int = 1_000_000
@@ -129,7 +133,15 @@ class BOConfig:
     # "pareto":   minimize Work and maximize delta_P together, no threshold;
     #             pick the result from the Pareto front plot at the end
     # "explore":  map Work and delta_P over the search space, no optimization
-    mode: str = "optimize"
+    # "total_work": minimize the TOTAL energy into the device during the P rise,
+    #             Work = integral(V * I_P dt) -- switching + capacitive charging +
+    #             leakage, no U subtraction -- subject to U_charge <= linear-rise
+    #             reference * (1 + u_charge_relative_tolerance). P is the shaped
+    #             rise then straight down to 0 (no flat top); U is always the
+    #             linear rise + flat top, and U_charge = integral(I_U dt) / area
+    #             over U's rise + flat top. Extra U charge over the linear
+    #             reference = polarization P left unswitched (see waveform.py).
+    mode: str = "total_work"
     rise_points: int = 10  # number of BO voltages describing the rise
     # linear-rise measurements averaged into the target: the first, the rest at random among the random runs
     linear_repeats: int = 10
@@ -168,10 +180,29 @@ class BOConfig:
     # (confirmation candidates, "feasible") uses the target itself.
     # "pareto": reference delta_P = target * (1 + this)
     p_lower_relative_tolerance: float = 1e-3
+    # "total_work": a protocol is feasible (BO constraint, "feasible" column,
+    # confirmation candidates and ranking) if its U_charge is at most this
+    # fraction above the linear-rise reference's. On BTO_PLD219_2 (1 us, 1.2 V)
+    # U_charge repeats to ~0.1 %, and 1 % of the polarization left unswitched
+    # raises it by ~5 %.
+    u_charge_relative_tolerance: float = 0.01
     random_seed: int = field(default_factory=lambda: time.time_ns() % (2**32))
     n_restarts: int = 5
     max_iter: int = 100
     use_low_noise_prior: bool = True  # True: GP assumes near-noiseless data (September behaviour)
+    # What the GP models for the delta_P constraint ("optimize" only;
+    # "total_work" applies the same idea to U_charge_NORM, mirrored:
+    # log(max(U_charge_NORM - 1 + c, c / 10))):
+    # "linear": delta_P_NORM itself. It saturates at ~1, so a GP fit across
+    #   the whole 0.3-1.0 range cannot resolve the few 0.1 % that separate
+    #   feasible from not near saturation (1.47 us: 1-3 % prediction error).
+    # "log_deficit": log(max(1 + c - delta_P_NORM, c / 10)), c =
+    #   constraint_log_offset -- stretches the region near saturation, so
+    #   0.996 vs 1.001 is a large difference for the GP, not a tiny one.
+    #   On hardware at 1.47 us: 18-22 % and one failed run (-31 %) with
+    #   "linear" vs 16-20.5 % in all three runs with "log_deficit".
+    constraint_transform: str = "log_deficit"
+    constraint_log_offset: float = 0.01
     max_time_s: float | None = None  # None avoids Botorch's Windows threadpoolctl timeout wrapper
 
     def __post_init__(self):
@@ -179,8 +210,8 @@ class BOConfig:
             raise ValueError("rise_points must be at least 2")
         if self.linear_repeats < 1:
             raise ValueError("linear_repeats must be at least 1")
-        if self.mode not in ("optimize", "explore", "pareto"):
-            raise ValueError(f"mode must be 'optimize', 'explore' or 'pareto', got {self.mode!r}")
+        if self.mode not in ("optimize", "explore", "pareto", "total_work"):
+            raise ValueError(f"mode must be 'optimize', 'explore', 'pareto' or 'total_work', got {self.mode!r}")
         if self.random_design not in ("uniform", "spread"):
             raise ValueError(f"random_design must be 'uniform' or 'spread', got {self.random_design!r}")
         if self.max_extra_random_measurements < 0:
@@ -189,6 +220,12 @@ class BOConfig:
             raise ValueError("confirm_top must be >= 0 and confirm_repeats >= 1")
         if self.confirm_noise_sd < 0:
             raise ValueError("confirm_noise_sd must be >= 0")
+        if self.constraint_transform not in ("linear", "log_deficit"):
+            raise ValueError(f"constraint_transform must be 'linear' or 'log_deficit', got {self.constraint_transform!r}")
+        if self.constraint_log_offset <= max(self.p_lower_relative_tolerance, 0.0):
+            raise ValueError("constraint_log_offset must exceed p_lower_relative_tolerance")
+        if self.u_charge_relative_tolerance < 0:
+            raise ValueError("u_charge_relative_tolerance must be >= 0")
         if self.reference_interval < 0:
             raise ValueError("reference_interval must be >= 0 (0 = no drift correction)")
         if self.reference_window < 1:
