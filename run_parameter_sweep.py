@@ -140,7 +140,7 @@ def _validate_all() -> None:
         cfg = _build(combo, repeat=1)
         linear = np.linspace(cfg.waveform.linear_minimum_voltage_v,
                              cfg.waveform.linear_maximum_voltage_v, cfg.bo.rise_points)
-        build_pund_waveform(linear, cfg.waveform, cfg.bo.mode == "total_work")
+        build_pund_waveform(linear, cfg.waveform)
 
 
 def _default_x_column() -> str | None:

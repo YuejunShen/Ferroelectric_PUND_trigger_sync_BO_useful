@@ -56,8 +56,6 @@ def run_once(cfg: ExperimentConfig, sweep_label: str = "", sweep_overrides: dict
             measurement.proposed_control_voltages_v,
             measurement.work_j,
             measurement.delta_p_c_per_m2,
-            measurement.u_charge_c_per_m2,
-            measurement.p_rise_charge_c_per_m2,
         )
         save_measurement(measurement, iteration, result, cfg)
         if result["phase"] in LINEAR_PHASES:
@@ -66,7 +64,7 @@ def run_once(cfg: ExperimentConfig, sweep_label: str = "", sweep_overrides: dict
         commanded_at_knots = rise_voltage(proposed, np.linspace(0.0, 1.0, proposed.size),
                                           cfg.waveform.rise_basis)
         knot_error = np.abs(measurement.measured_control_voltages_v - commanded_at_knots)
-        print(f"Work={result['Work']:.8g} J, {_constraint_text(result)}, "
+        print(f"Work={result['Work']:.8g} J, delta_P={result['delta_P']:.8g} C/m^2, "
               f"feasible={result['feasible']}, phase={result['phase']}, "
               f"max|measured-proposed|={knot_error.max():.4g} V")
         proposed_voltage = panel.run_responsive(optimizer.propose)
@@ -77,7 +75,7 @@ def run_once(cfg: ExperimentConfig, sweep_label: str = "", sweep_overrides: dict
             break
         iteration += 1
 
-    if (cfg.bo.mode in ("optimize", "total_work") and cfg.bo.confirm_top > 0
+    if (cfg.bo.mode == "optimize" and cfg.bo.confirm_top > 0
             and not panel.stop_requested and cfg.history_file.exists()):
         confirm_top_protocols(cfg, optimizer, panel, iteration)
 
@@ -86,22 +84,18 @@ def run_once(cfg: ExperimentConfig, sweep_label: str = "", sweep_overrides: dict
         panel.finish(block=block_on_finish)
         return panel.stop_requested
 
-    if cfg.bo.mode == "total_work":
-        # Both are built around delta_P and the P-U subtracted current.
-        print("total_work mode: evolution video and landscape plot skipped.")
-    else:
-        try:
-            video_path = make_video(cfg.history_file, default_output_path(cfg.history_file),
-                                    cfg.device.electrode_area_m2, cfg.waveform)
-            print(f"Evolution video saved to {video_path}")
-        except Exception as exc:
-            print(f"Could not generate evolution video: {exc}")
+    try:
+        video_path = make_video(cfg.history_file, default_output_path(cfg.history_file),
+                                cfg.device.electrode_area_m2, cfg.waveform)
+        print(f"Evolution video saved to {video_path}")
+    except Exception as exc:
+        print(f"Could not generate evolution video: {exc}")
 
-        try:
-            landscape_path = plot_landscape(cfg.history_file)
-            print(f"Landscape plot saved to {landscape_path}")
-        except Exception as exc:
-            print(f"Could not generate landscape plot: {exc}")
+    try:
+        landscape_path = plot_landscape(cfg.history_file)
+        print(f"Landscape plot saved to {landscape_path}")
+    except Exception as exc:
+        print(f"Could not generate landscape plot: {exc}")
 
     if cfg.bo.mode == "pareto":
         try:
@@ -135,13 +129,12 @@ def confirm_top_protocols(cfg: ExperimentConfig, optimizer: BayesianRiseOptimize
             measurement.work_j,
             measurement.delta_p_c_per_m2,
             candidate,
-            measurement.u_charge_c_per_m2,
-            measurement.p_rise_charge_c_per_m2,
         )
         save_measurement(measurement, iteration, result, cfg)
         if result["phase"] in LINEAR_PHASES:
             rewrite_history_references(cfg, optimizer.data)
-        print(f"Work={result['Work']:.8g} J, {_constraint_text(result)}, feasible={result['feasible']}")
+        print(f"Work={result['Work']:.8g} J, delta_P={result['delta_P']:.8g} C/m^2, "
+              f"feasible={result['feasible']}")
         next_protocol = plan[step + 1][0] if step + 1 < len(plan) else protocol
         panel.update(measurement, result, next_protocol, iteration)
         iteration += 1
@@ -150,24 +143,14 @@ def confirm_top_protocols(cfg: ExperimentConfig, optimizer: BayesianRiseOptimize
             break
     summary = optimizer.confirmation_summary(candidates)
     path = save_confirmation_summary(cfg, summary)
-    norm = "U_charge_NORM" if cfg.bo.mode == "total_work" else "delta_P_NORM"
     print(summary[["rank", "candidate", "source_evaluation", "bo_Work_NORM", "n", "Work_NORM_mean",
-                   "Work_NORM_std", f"{norm}_mean", "feasible_fraction"]].to_string(index=False))
+                   "Work_NORM_std", "delta_P_NORM_mean", "feasible_fraction"]].to_string(index=False))
     best = summary.iloc[0]
     print(f"Confirmed best: candidate {int(best['candidate'])} (evaluation "
           f"{int(best['source_evaluation'])}), Work reduction {best['work_reduction_pct']:.1f} "
           f"+/- {100 * best['Work_NORM_sem']:.1f} % (mean +/- s.e.m.)"
-          + ("" if best["meets_target"] else
-             " -- NONE met the U charge limit on average" if cfg.bo.mode == "total_work" else
-             " -- NONE reached the delta_P target (within noise) on average"))
+          + ("" if best["meets_target"] else " -- NONE reached the delta_P target (within noise) on average"))
     print(f"Confirmation summary saved to {path}")
-
-
-def _constraint_text(result: dict) -> str:
-    """The constraint quantity of a result row, for the console."""
-    if "U_charge" in result:
-        return f"U_charge={result['U_charge']:.8g} C/m^2 (limit {result['U_limit']:.8g})"
-    return f"delta_P={result['delta_P']:.8g} C/m^2"
 
 
 def main() -> None:

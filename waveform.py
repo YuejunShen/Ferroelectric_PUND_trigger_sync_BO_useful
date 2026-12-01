@@ -14,13 +14,6 @@ the arbitrary rise ends up: the rise is
 concatenated directly into the flat top with no forced continuity, so BO is
 free to shape the approach without that shape also having to hit the target
 amplitude at its last knot.
-
-BOConfig.mode == "total_work" (build_pund_waveform(..., total_work=True))
-uses a different pair: positive pulse 1 (P) is the BO-shaped rise followed
-directly by a linear fall to 0 from the rise's last value (no flat top);
-positive pulse 2 (U) is always the linear reference rise -> flat top ->
-linear fall. U is then the same for every protocol, so any extra charge it
-draws over the linear reference is polarization P left unswitched.
 """
 
 from dataclasses import dataclass
@@ -106,15 +99,13 @@ def build_shaped_rise(control_voltages_v: np.ndarray, rise_time_s: float, sample
     return rise_voltage(controls, np.linspace(0.0, 1.0, count), basis)
 
 
-def positive_rise_windows(cfg: PUNDWaveformConfig, total_work: bool = False) -> PundTiming:
+def positive_rise_windows(cfg: PUNDWaveformConfig) -> PundTiming:
     """Offsets of each positive pulse's rise onset, relative to the AWG
-    buffer restart (t=0 = start of pre_baseline_s). total_work: the
-    "total_work" mode's pulses (P has no flat top, see the module docstring)."""
+    buffer restart (t=0 = start of pre_baseline_s)."""
     reset_pulse_duration = cfg.reset_width_s + 2.0 * cfg.other_ramp_s
     positive_pulse_duration = cfg.rise_time_s + cfg.pulse_width_s + cfg.other_ramp_s
-    first_pulse_duration = (cfg.rise_time_s + cfg.other_ramp_s) if total_work else positive_pulse_duration
     first_rise_start = cfg.pre_baseline_s + reset_pulse_duration + cfg.gap1_s
-    second_rise_start = first_rise_start + first_pulse_duration + cfg.gap2_s
+    second_rise_start = first_rise_start + positive_pulse_duration + cfg.gap2_s
     period_duration = (second_rise_start + positive_pulse_duration
                        + cfg.post_baseline_s)
     return PundTiming(
@@ -126,9 +117,7 @@ def positive_rise_windows(cfg: PUNDWaveformConfig, total_work: bool = False) -> 
     )
 
 
-def build_pund_waveform(control_voltages_v: np.ndarray, cfg: PUNDWaveformConfig,
-                        total_work: bool = False) -> tuple[ArbWaveform, PundTiming]:
-    """total_work: build the "total_work" mode's P and U (see the module docstring)."""
+def build_pund_waveform(control_voltages_v: np.ndarray, cfg: PUNDWaveformConfig) -> tuple[ArbWaveform, PundTiming]:
     # Point count is whatever control_voltages_v provides -- how many knots
     # to use is a BO search-space decision (BOConfig.rise_points), not a
     # waveform-building one; build_shaped_rise below only requires >= 2.
@@ -159,17 +148,7 @@ def build_pund_waveform(control_voltages_v: np.ndarray, cfg: PUNDWaveformConfig,
     shaped_rise = build_shaped_rise(controls, cfg.rise_time_s, cfg.sample_rate_hz, cfg.rise_basis)
     flat_top = _constant(positive_amplitude, cfg.pulse_width_s, cfg.sample_rate_hz)
     fall = _ramp(positive_amplitude, 0.0, cfg.other_ramp_s, cfg.sample_rate_hz)
-    if total_work:
-        # P: shaped rise, then straight down to 0 from wherever it ended.
-        # U: the linear reference rise (same samples as a linear P rise).
-        first_pulse = np.concatenate((shaped_rise, _ramp(shaped_rise[-1], 0.0, cfg.other_ramp_s,
-                                                         cfg.sample_rate_hz)))
-        linear_rise = build_shaped_rise(
-            np.array([cfg.linear_minimum_voltage_v, cfg.linear_maximum_voltage_v]),
-            cfg.rise_time_s, cfg.sample_rate_hz, "points")
-        second_pulse = np.concatenate((linear_rise, flat_top, fall))
-    else:
-        first_pulse = second_pulse = np.concatenate((shaped_rise, flat_top, fall))
+    positive_pulse = np.concatenate((shaped_rise, flat_top, fall))
 
     reset_rise = _ramp(0.0, cfg.reset_voltage_v, cfg.other_ramp_s, cfg.sample_rate_hz)
     reset_flat = _constant(cfg.reset_voltage_v, cfg.reset_width_s, cfg.sample_rate_hz)
@@ -180,14 +159,14 @@ def build_pund_waveform(control_voltages_v: np.ndarray, cfg: PUNDWaveformConfig,
         _constant(0.0, cfg.pre_baseline_s, cfg.sample_rate_hz),
         reset_pulse,
         _constant(0.0, cfg.gap1_s, cfg.sample_rate_hz),
-        first_pulse,
+        positive_pulse,
         _constant(0.0, cfg.gap2_s, cfg.sample_rate_hz),
-        second_pulse,
+        positive_pulse,
         _constant(0.0, cfg.post_baseline_s, cfg.sample_rate_hz),
     ))
     if voltage.size > cfg.maximum_arb_points:
         raise ValueError(f"ARB waveform has {voltage.size} points; limit is {cfg.maximum_arb_points}")
-    timing = positive_rise_windows(cfg, total_work)
+    timing = positive_rise_windows(cfg)
     return ArbWaveform(voltage_v=voltage, sample_rate_hz=cfg.sample_rate_hz), timing
 
 
